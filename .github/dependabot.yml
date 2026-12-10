@@ -1,0 +1,27 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The Linux Foundation
+
+# Dependabot opens its pull requests on the GitHub mirror, and
+# call-github2gerrit.yaml carries each one into Gerrit for review.
+# Configuration options:
+# https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
+
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "CI(actions)"
+    # Wait a week before proposing a release, so a retracted or
+    # quickly superseded one never reaches review. zizmor's
+    # dependabot-cooldown audit requires this.
+    cooldown:
+      default-days: 7
+    # One pull request, and one Gerrit change, per week.
+    groups:
+      actions-deps:
+        patterns:
+          - "*"
