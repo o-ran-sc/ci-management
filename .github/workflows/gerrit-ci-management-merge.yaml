@@ -42,8 +42,14 @@ on:
         required: true
         type: string
 
+# Grant nothing by default; the job below asks for what it needs.
+permissions: {}
+
 jobs:
   call-gerrit-ci-management-merge:
+    permissions:
+      contents: read # check out the change and the repository
+      actions: read # the reporting job reads this run's jobs
     # yamllint disable-line rule:line-length
     uses: lfit/releng-reusable-workflows/.github/workflows/gerrit-ci-management-merge.yaml@a3c4d8f99fe87e0f434b78fec69f34a74098565a # v0.13.0
     with:
