@@ -1,5 +1,78 @@
 ---
-name: Call Gerrit ci-management Verify
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The Linux Foundation
+
+# =============================================================================
+# EXAMPLE: Gerrit ci-management verify caller
+# =============================================================================
+# gerrit_to_platform dispatches this workflow when a patchset arrives in
+# a ci-management repository's Gerrit. It checks that the voting
+# account can read the change, clears the previous vote, runs the
+# reusable ci-management verify workflow (a 'Lint' job running the
+# change's pre-commit hooks and a 'JJB' job generating its Jenkins
+# jobs), and votes Verified on the change from the run's overall
+# conclusion.
+#
+# FILE NAME: gerrit_to_platform discovers a workflow by its file name.
+# A copy MUST keep both 'gerrit' and 'verify' in its name, as this
+# file's name does, and MUST NOT contain 'required':
+# gerrit_to_platform keeps such names for the required workflows it
+# dispatches from an organisation's '.github' repository, and does
+# not dispatch them from the project.
+#
+# DEPLOYMENT NOTES:
+#   * Copy this file into the ci-management repository's
+#     .github/workflows/. TARGET_REPO then stays empty and the
+#     caller's own repository is checked out.
+#   * The repository keeps lfit/releng-global-jjb as a submodule at
+#     its root, linked into its JJB tree as jjb/global-jjb; the JJB job
+#     checks submodules out. Its .pre-commit-config.yaml holds the
+#     hooks the 'Lint' job runs, and should include actionlint-py; see
+#     docs/ci-management-verify.md in generic-workflows.
+#   * Set the repository or organisation variables GERRIT_SERVER,
+#     GERRIT_SSH_USER, GERRIT_KNOWN_HOSTS and GERRIT_URL, and the
+#     secret GERRIT_SSH_PRIVKEY. O-RAN-SC votes as GERRIT_SSH_USER,
+#     the account the earlier caller voted with. The 'visibility',
+#     'prepare' and 'vote' jobs read the first three and the secret to
+#     reach Gerrit over SSH as the voting account; the reusable reads
+#     GERRIT_URL alone.
+#   * 'visibility', 'prepare' and 'vote' block egress except to the
+#     hosts in the organisation's Gerrit-servers allow-list
+#     (.github/harden-runner/lf-gerrit-servers/gerrit_servers.txt in
+#     lfreleng-actions/.github). A project Gerrit missing from that
+#     list is blocked; add it there.
+#   * The 'Lint' and 'JJB' jobs block egress except to the
+#     organisation allow-list, which carries PyPI and the LF project
+#     Gerrit servers. A host the hooks or a submodule need that is
+#     missing from it needs harden_runner_supplemental_allowlist.
+#
+# Jobs, in order:
+#   visibility              can the voting account read the change?
+#   prepare                 clear the previous vote
+#   ci-management-verify    the reusable workflow
+#   vote                    vote Verified from the run's conclusion
+#
+# gerrit_to_platform dispatches private changes too, which the voting
+# account cannot read, and GitHub holds no copy of their refs. The
+# 'visibility' job gates every later job:
+#   * Readable change: succeeds with visible=true; the later jobs run
+#     as before.
+#   * Private (unreadable) change: succeeds with visible=false; the
+#     later jobs are skipped, so no vote and no failure email. Making
+#     the change public dispatches a fresh run, which verifies it.
+#   * Gerrit unreachable, a refused credential or an unreadable
+#     answer: fails with no output; the later jobs are skipped and the
+#     failed 'visibility' job is the signal.
+# The gate stays until the project's Gerrit runs the gerrit_to_platform
+# dispatcher fix (v0.4.0), and can then be removed.
+#
+# Voting lives here rather than in the reusable workflow, so the
+# reusable never receives the Gerrit SSH key, and which account votes
+# stays this caller's choice: a project wanting an advisory run, as
+# the legacy 'comment-only' input gave, has an account without voting
+# rights run it.
+# =============================================================================
+name: "Gerrit CI Management Verify"
 
 # yamllint disable-line rule:truthy
 on:
@@ -41,26 +114,175 @@ on:
         description: "Gerrit refspec of change"
         required: true
         type: string
+      TARGET_REPO:
+        description: "GitHub repository under review (owner/name)"
+        required: false
+        type: string
+        default: ""
 
-# Grant nothing by default; the job below asks for what it needs.
+concurrency:
+  # One group per change, queued rather than cancelled. Cancelling a
+  # run cannot retract a vote it has already sent over SSH, and the
+  # 'vote' job runs under always(), so a cancelled run's vote could
+  # land after its replacement's 'prepare' clear and show a result
+  # before that run finishes. A repeat dispatch for the same change
+  # waits for the run in flight, and GitHub keeps one pending run per
+  # group, replacing a pending one with a newer, so each run's vote
+  # lands before the next run's clear. Gerrit allows the same
+  # Change-Id in more than one project, and a central '.github'
+  # repository dispatches for every project, so the project keeps one
+  # project's runs out of another's group.
+  # yamllint disable-line rule:line-length
+  group: ci-management-verify-${{ github.workflow }}-${{ inputs.GERRIT_PROJECT }}-${{ inputs.GERRIT_BRANCH }}-${{ inputs.GERRIT_CHANGE_ID || github.run_id }}
+  cancel-in-progress: false
+
 permissions: {}
 
 jobs:
-  call-gerrit-ci-management-verify:
+  # Remove this job, and the 'visibility' needs and conditions below,
+  # once the project's Gerrit runs a gerrit_to_platform release with
+  # the dispatcher fix (lfit/releng-gerrit_to_platform#116, v0.4.0),
+  # which stops dispatching private changes.
+  visibility:
+    name: "Change visibility"
+    runs-on: ubuntu-latest
+    # The check travels to Gerrit over SSH, so GITHUB_TOKEN needs no
+    # scopes.
+    permissions: {}
+    timeout-minutes: 5
+    outputs:
+      visible: ${{ steps.check.outputs.visible }}
+    steps:
+      - name: "Load egress allow-list"
+        # yamllint disable-line rule:line-length
+        uses: lfreleng-actions/harden-runner-block-action@65ff87957e1cac2de3203a85dbb07c31810321cb # v0.16.4
+        with:
+          # yamllint disable-line rule:line-length
+          config: "lfreleng-actions//.github/harden-runner/lf-gerrit-servers/gerrit_servers.txt@6e6cab073a93c0d58e4e8846d44e1cbddbac975b" # v0.21.0
+      - name: "Harden runner"
+        # yamllint disable-line rule:line-length
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          disable-telemetry: true
+          allowed-endpoints: >
+            ${{ env.CONNECTION_ALLOW_LIST }}
+      # The default 'ssh' mode asks as the voting account: what matters
+      # is whether that account can read the change, not anonymous
+      # users. A refused credential, an unreachable server or an
+      # unreadable answer fails this step rather than reporting
+      # 'false'.
+      - name: "Is the change visible to the voting account?"
+        id: check
+        # yamllint disable-line rule:line-length
+        uses: lfreleng-actions/gerrit-change-visible-action@627c838d6bc46945b9410e6b34a59671d68c1db6 # v0.0.3
+        with:
+          gerrit-change-number: ${{ inputs.GERRIT_CHANGE_NUMBER }}
+          host: ${{ vars.GERRIT_SERVER }}
+          username: ${{ vars.GERRIT_SSH_USER }}
+          # yamllint disable-line rule:line-length
+          key: ${{ secrets.GERRIT_SSH_PRIVKEY }} # zizmor: ignore[secrets-outside-env]
+          known_hosts: ${{ vars.GERRIT_KNOWN_HOSTS }}
+
+  prepare:
+    name: "Clear vote"
+    needs: visibility
+    if: needs.visibility.outputs.visible == 'true'
+    runs-on: ubuntu-latest
+    # Votes travel to Gerrit over SSH, so GITHUB_TOKEN needs no scopes.
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: "Load egress allow-list"
+        # yamllint disable-line rule:line-length
+        uses: lfreleng-actions/harden-runner-block-action@65ff87957e1cac2de3203a85dbb07c31810321cb # v0.16.4
+        with:
+          # yamllint disable-line rule:line-length
+          config: "lfreleng-actions//.github/harden-runner/lf-gerrit-servers/gerrit_servers.txt@6e6cab073a93c0d58e4e8846d44e1cbddbac975b" # v0.21.0
+      - name: "Harden runner"
+        # yamllint disable-line rule:line-length
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          disable-telemetry: true
+          allowed-endpoints: >
+            ${{ env.CONNECTION_ALLOW_LIST }}
+      - name: "Clear votes"
+        # yamllint disable-line rule:line-length
+        uses: lfreleng-actions/gerrit-review-action@31093af31cec3755c34d8563ee54e2b7eb3a4eac # v1.3.1
+        with:
+          host: ${{ vars.GERRIT_SERVER }}
+          username: ${{ vars.GERRIT_SSH_USER }}
+          # yamllint disable-line rule:line-length
+          key: ${{ secrets.GERRIT_SSH_PRIVKEY }} # zizmor: ignore[secrets-outside-env]
+          known_hosts: ${{ vars.GERRIT_KNOWN_HOSTS }}
+          gerrit-change-number: ${{ inputs.GERRIT_CHANGE_NUMBER }}
+          gerrit-patchset-number: ${{ inputs.GERRIT_PATCHSET_NUMBER }}
+          vote-type: clear
+      - name: "Allow replication"
+        run: sleep 10s
+
+  ci-management-verify:
+    name: "CI Management Verify"
+    needs: [visibility, prepare]
+    if: needs.visibility.outputs.visible == 'true'
     permissions:
-      contents: read # check out the change and the repository
-      actions: read # the reporting job reads this run's jobs
+      contents: read
     # yamllint disable-line rule:line-length
-    uses: lfit/releng-reusable-workflows/.github/workflows/gerrit-ci-management-verify.yaml@a3c4d8f99fe87e0f434b78fec69f34a74098565a # v0.13.0
+    uses: lfreleng-actions/generic-workflows/.github/workflows/ci-management-verify.yaml@7b5720020b61b6aead324badce794089cc2ae208 # v0.8.2
     with:
-      GERRIT_BRANCH: ${{ inputs.GERRIT_BRANCH }}
-      GERRIT_CHANGE_ID: ${{ inputs.GERRIT_CHANGE_ID }}
-      GERRIT_CHANGE_NUMBER: ${{ inputs.GERRIT_CHANGE_NUMBER }}
-      GERRIT_CHANGE_URL: ${{ inputs.GERRIT_CHANGE_URL }}
-      GERRIT_EVENT_TYPE: ${{ inputs.GERRIT_EVENT_TYPE }}
-      GERRIT_PATCHSET_NUMBER: ${{ inputs.GERRIT_PATCHSET_NUMBER }}
-      GERRIT_PATCHSET_REVISION: ${{ inputs.GERRIT_PATCHSET_REVISION }}
-      GERRIT_PROJECT: ${{ inputs.GERRIT_PROJECT }}
-      GERRIT_REFSPEC: ${{ inputs.GERRIT_REFSPEC }}
-    secrets:
-      GERRIT_SSH_PRIVKEY: ${{ secrets.GERRIT_SSH_PRIVKEY }}
+      repository: ${{ inputs.TARGET_REPO }}
+      gerrit_refspec: ${{ inputs.GERRIT_REFSPEC }}
+      gerrit_project: ${{ inputs.GERRIT_PROJECT }}
+      gerrit_branch: ${{ inputs.GERRIT_BRANCH }}
+      # gerrit_url falls back to the GERRIT_URL repository variable.
+      # path_prefix ('.') and jjb_path ('jjb') suit the usual layout.
+
+  vote:
+    name: "Set vote"
+    # always() keeps a failed 'prepare' or 'ci-management-verify' from
+    # skipping the vote; the visibility test still skips it when the
+    # change is unreadable or the check itself failed. A run cancelled
+    # by hand or by the platform still votes its conclusion. A recheck
+    # of the same change queues behind the run in flight rather than
+    # cancelling it.
+    if: ${{ always() && needs.visibility.outputs.visible == 'true' }}
+    needs: [visibility, prepare, ci-management-verify]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read # workflow-conclusion reads job results via the API
+    timeout-minutes: 5
+    steps:
+      - name: "Load egress allow-list"
+        # yamllint disable-line rule:line-length
+        uses: lfreleng-actions/harden-runner-block-action@65ff87957e1cac2de3203a85dbb07c31810321cb # v0.16.4
+        with:
+          # yamllint disable-line rule:line-length
+          config: "lfreleng-actions//.github/harden-runner/lf-gerrit-servers/gerrit_servers.txt@6e6cab073a93c0d58e4e8846d44e1cbddbac975b" # v0.21.0
+      - name: "Harden runner"
+        # yamllint disable-line rule:line-length
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          disable-telemetry: true
+          allowed-endpoints: >
+            ${{ env.CONNECTION_ALLOW_LIST }}
+      - name: "Get conclusion"
+        # yamllint disable-line rule:line-length
+        uses: im-open/workflow-conclusion@8eac7f17381a6917bc04fec3e2c92e70ebc37526 # v3.0.0
+      - name: "Set vote"
+        # yamllint disable-line rule:line-length
+        uses: lfreleng-actions/gerrit-review-action@31093af31cec3755c34d8563ee54e2b7eb3a4eac # v1.3.1
+        with:
+          host: ${{ vars.GERRIT_SERVER }}
+          username: ${{ vars.GERRIT_SSH_USER }}
+          # yamllint disable-line rule:line-length
+          key: ${{ secrets.GERRIT_SSH_PRIVKEY }} # zizmor: ignore[secrets-outside-env]
+          known_hosts: ${{ vars.GERRIT_KNOWN_HOSTS }}
+          gerrit-change-number: ${{ inputs.GERRIT_CHANGE_NUMBER }}
+          gerrit-patchset-number: ${{ inputs.GERRIT_PATCHSET_NUMBER }}
+          # workflow-conclusion does not recognise a 'timed_out' job
+          # and can then report success; a dependency that did not
+          # succeed must never earn a positive vote.
+          # yamllint disable-line rule:line-length
+          vote-type: ${{ (needs.prepare.result != 'success' || needs.ci-management-verify.result != 'success') && env.WORKFLOW_CONCLUSION == 'success' && 'failure' || env.WORKFLOW_CONCLUSION }}
